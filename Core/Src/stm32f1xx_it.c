@@ -56,6 +56,15 @@
 
 /* External variables --------------------------------------------------------*/
 extern TIM_HandleTypeDef htim4;
+extern DMA_HandleTypeDef hdma_usart2_rx;
+extern DMA_HandleTypeDef hdma_usart2_tx;
+extern UART_HandleTypeDef huart2;
+
+/*
+ * 外部标志: 在 main.c 中定义，由 IDLE 中断设置，主循环处理
+ */
+extern volatile uint8_t  uart2_rx_idle_flag;
+
 /* USER CODE BEGIN EV */
 
 /* USER CODE END EV */
@@ -199,6 +208,34 @@ void SysTick_Handler(void)
 /******************************************************************************/
 
 /**
+  * @brief This function handles DMA1 channel6 global interrupt.
+  */
+void DMA1_Channel6_IRQHandler(void)
+{
+  /* USER CODE BEGIN DMA1_Channel6_IRQn 0 */
+
+  /* USER CODE END DMA1_Channel6_IRQn 0 */
+  HAL_DMA_IRQHandler(&hdma_usart2_rx);
+  /* USER CODE BEGIN DMA1_Channel6_IRQn 1 */
+
+  /* USER CODE END DMA1_Channel6_IRQn 1 */
+}
+
+/**
+  * @brief This function handles DMA1 channel7 global interrupt.
+  */
+void DMA1_Channel7_IRQHandler(void)
+{
+  /* USER CODE BEGIN DMA1_Channel7_IRQn 0 */
+
+  /* USER CODE END DMA1_Channel7_IRQn 0 */
+  HAL_DMA_IRQHandler(&hdma_usart2_tx);
+  /* USER CODE BEGIN DMA1_Channel7_IRQn 1 */
+
+  /* USER CODE END DMA1_Channel7_IRQn 1 */
+}
+
+/**
   * @brief This function handles TIM4 global interrupt.
   */
 void TIM4_IRQHandler(void)
@@ -210,6 +247,52 @@ void TIM4_IRQHandler(void)
   /* USER CODE BEGIN TIM4_IRQn 1 */
 
   /* USER CODE END TIM4_IRQn 1 */
+}
+
+/**
+  * @brief This function handles USART2 global interrupt.
+  *
+  * 同时处理 UART 标准中断 (由 HAL 库管理) 和 IDLE 中断。
+  *
+  * IDLE 中断: 当 RX 线路上连续一个字节时间内没有数据时触发。
+  * 这表示一帧数据接收完成。DMA 已将数据拷贝到缓冲区。
+  *
+  * 处理流程:
+  *   1. 检查是否发生了 IDLE 中断
+  *   2. 清除 IDLE 标志 (通过读取 SR 再读取 DR 完成)
+  *   3. 设置标志位通知主循环处理
+  */
+void USART2_IRQHandler(void)
+{
+  /* ── IDLE 中断处理 (DMA接收完成检测) ──
+   *
+   * STM32F1 的 USART IDLE 检测在 SR 寄存器中:
+   *   当 RXNE 没有置位 (没有新数据) 且 RX 线保持空闲一帧时间后，IDLE 置位。
+   *
+   * 注意: 必须先处理 IDLE，因为 HAL_UART_IRQHandler 内部也会读取 SR/DR，
+   *       可能清除 IDLE 标志。所以需要先检查 IDLE 标志。 */
+  if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_IDLE)) {
+    /*
+     * 清除 IDLE 标志:
+     * STM32F1 清除 IDLE 的步骤是: 先读 SR，再读 DR。
+     * __HAL_UART_CLEAR_IDLEFLAG 宏执行此操作。
+     *
+     * 注意: 读取 DR 不会丢失数据，因为 DMA 已经将数据搬走了。
+     * 但需要先暂停 DMA，读取 DR 清除 IDLE，然后重新处理 DMA 剩余数据。
+     */
+
+    /* 暂停 DMA 接收通道 */
+    __HAL_DMA_DISABLE(huart2.hdmarx);
+
+    /* 清除 IDLE 标志 (读 SR + 读 DR) */
+    __HAL_UART_CLEAR_IDLEFLAG(&huart2);
+
+    /* 设置标志位 */
+    uart2_rx_idle_flag = 1;
+  }
+
+  /* HAL 标准中断处理 (错误处理等) */
+  HAL_UART_IRQHandler(&huart2);
 }
 
 /* USER CODE BEGIN 1 */

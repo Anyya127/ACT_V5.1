@@ -123,8 +123,8 @@ void PID_Init(PID_Controller *pid, float Kp, float Ki, float Kd,
     if (pid->config.enable_integral_limit) {
         float range = out_max - out_min;
         if (range > 0.0f) {
-            pid->config.integral_limit_max = out_max * 0.8f;
-            pid->config.integral_limit_min = out_min * 0.8f;
+            pid->config.integral_limit_max = out_max * 2.0f;
+            pid->config.integral_limit_min = out_min * 2.0f;
         }
     }
 

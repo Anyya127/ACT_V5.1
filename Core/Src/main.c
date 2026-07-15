@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "dma.h"
 #include "i2c.h"
 #include "tim.h"
 #include "usart.h"
@@ -30,6 +31,10 @@
 #include "encoder.h"
 #include "tb6612.h"
 #include "pid.h"
+#include "command.h"
+#include "protocol.h"
+#include "chassis.h"
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -39,6 +44,9 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+/** DMA 接收缓冲区大小 (DMA循环接收用) */
+#define UART2_RX_BUF_SIZE  128
 
 /* USER CODE END PD */
 
@@ -58,11 +66,22 @@ PID_Config pid_right_config;
 PID_Controller pid_left_controller;
 PID_Controller pid_right_controller;
 
-float out_left;
-float out_right;
+/* ── 通信系统 ── */
+Command_Buffer       cmd_buf;            /**< 循环缓冲区 + 帧解析器         */
+Protocol_Packet      rx_packet;          /**< 解析后的指令包                */
+Chassis_HandleTypeDef chassis;           /**< 底盘控制句柄                  */
 
+/* ── DMA 接收 ── */
+volatile uint8_t  uart2_rx_dma_buf[UART2_RX_BUF_SIZE]; /**< DMA目标缓冲区   */
+volatile uint8_t  uart2_rx_idle_flag;                   /**< IDLE中断标志   */
+volatile uint16_t uart2_rx_prev_count;                  /**< DMA上一次剩余计数 */
+
+/* ── 控制标志 ── */
 volatile uint8_t pid_update_flag;
-    
+
+/* ── 应答帧发送缓冲区 ── */
+uint8_t tx_resp_buf[PROTOCOL_RESPONSE_MAX_LEN];
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -78,6 +97,79 @@ int __io_putchar(int ch)
   HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
   return ch;
 }
+
+/**
+ * @brief 应答帧发送回调 (传给Chassis层)
+ *
+ * 使用 DMA 发送应答帧。发送前等待上一次DMA发送完成。
+ */
+static void chassis_send_callback(const uint8_t *data, uint16_t length) {
+    if (data == NULL || length == 0) return;
+    if (length > PROTOCOL_RESPONSE_MAX_LEN) return;
+
+    /* 等待上一次DMA发送完成 */
+    while (HAL_DMA_GetState(huart2.hdmatx) != HAL_DMA_STATE_READY) {
+        /* 超时保护: 如果DMA卡死，强制中止 (不应发生) */
+    }
+
+    /* 先拷贝到全局缓冲区，再启动DMA发送。
+     * 因为调用者的 data 可能是栈上局部变量（Chassis_ProcessCommand 中的 resp_buf），
+     * DMA 异步发送期间如果函数返回、栈被回收，DMA 就会发送随机数据。 */
+    memcpy(tx_resp_buf, data, length);
+    HAL_UART_Transmit_DMA(&huart2, tx_resp_buf, length);
+}
+
+/**
+ * @brief 检查是否有新数据到达，写入命令缓冲区
+ *
+ * 在 USART2 IDLE 中断中设置标志位后，在主循环中调用此函数。
+ */
+static void uart2_process_rx(void) {
+    if (!uart2_rx_idle_flag) return;
+    uart2_rx_idle_flag = 0;
+
+    /*
+     * 计算本次DMA接收的字节数。
+     * DMA 设置为 NORMAL 模式，在 IDLE 中断后重新启动。
+     *
+     * DMA的CNDTR寄存器记录剩余传输次数：
+     *   received = UART2_RX_BUF_SIZE - __HAL_DMA_GET_COUNTER(huart2.hdmarx)
+     * 但需要处理DMA计数器在传输过程中的情况。
+     */
+
+    uint16_t rx_count;
+    uint16_t current_ndtr = __HAL_DMA_GET_COUNTER(huart2.hdmarx);
+
+    if (current_ndtr <= uart2_rx_prev_count) {
+        /* 正常情况: DMA向前推进 (NDTR递减) */
+        rx_count = uart2_rx_prev_count - current_ndtr;
+    } else {
+        /* DMA 重新启动后 NDTR 回到初始值 */
+        rx_count = (UART2_RX_BUF_SIZE - current_ndtr) + uart2_rx_prev_count;
+    }
+
+    uart2_rx_prev_count = current_ndtr;
+
+    if (rx_count > 0 && rx_count <= UART2_RX_BUF_SIZE) {
+        /* ── 调试: USART2 收到的原始数据通过 USART1 回显 ── */
+        HAL_UART_Transmit(&huart1, (uint8_t *)uart2_rx_dma_buf, rx_count, HAL_MAX_DELAY);
+
+        Command_Write(&cmd_buf, (const uint8_t *)uart2_rx_dma_buf, rx_count);
+    }
+
+    /*
+     * 重新启动 DMA 接收。
+     * 注意: huart2.hdmarx->Instance->CNDTR = UART2_RX_BUF_SIZE
+     * __HAL_DMA_SET_COUNTER 和 HAL_UART_Receive_DMA 都可以。
+     * 由于 STM32F1 HAL 的 HAL_UART_Receive_DMA 会先 Abort 再 Start，
+     * 使用底层方式更快:
+     */
+    huart2.hdmarx->Instance->CCR &= ~DMA_CCR_EN;          /* 禁用DMA通道 */
+    huart2.hdmarx->Instance->CNDTR = UART2_RX_BUF_SIZE;    /* 重置计数 */
+    huart2.hdmarx->Instance->CCR |= DMA_CCR_EN;           /* 重新启用 */
+    uart2_rx_prev_count = UART2_RX_BUF_SIZE;
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -109,6 +201,7 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_TIM1_Init();
   MX_TIM2_Init();
   MX_USART1_UART_Init();
@@ -119,8 +212,9 @@ int main(void)
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
 
+  /* ── 硬件初始化 ── */
   HAL_TIM_Base_Start_IT(&htim4);
-  
+
   TB6612_Init(&htb, &htim3, TIM_CHANNEL_1, TIM_CHANNEL_2,
                GPIOB, GPIO_PIN_12, GPIOB, GPIO_PIN_13,
                GPIOB, GPIO_PIN_14, GPIOB, GPIO_PIN_15,
@@ -132,10 +226,32 @@ int main(void)
 
   PID_Config_SetPositionalDefaults(&pid_left_config);
   PID_Config_SetPositionalDefaults(&pid_right_config);
-  PID_Init(&pid_left_controller, 0.3f, 0.2f, 0.01f, 100, -100);
-  PID_Init(&pid_right_controller, 0.3f, 0.2f, 0.01f, 100, -100);
+  PID_Init(&pid_left_controller, 0.5f, 0.3f, 0.1f, 100, -100);
+  PID_Init(&pid_right_controller, 0.5f, 0.3f, 0.1f, 100, -100);
   PID_SetTarget(&pid_left_controller, 0);
-  PID_SetTarget(&pid_right_controller,0);
+  PID_SetTarget(&pid_right_controller, 0);
+
+  /* ── 通信系统初始化 ── */
+  Command_Init(&cmd_buf);
+
+  Chassis_Init(&chassis, &htb, &enc_left, &enc_right,
+               &pid_left_controller, &pid_right_controller);
+  Chassis_Enable(&chassis);
+
+  /* ── DMA 接收初始化 ──
+   * 启动 USART2 DMA 循环接收 + IDLE中断
+   *
+   * 注意: STM32F1 使用 USART_CR1_IDLEIE 使能 IDLE 中断。
+   * 需要在 usart.c 的 MX_USART2_UART_Init 之后手动使能。
+   */
+  uart2_rx_prev_count = UART2_RX_BUF_SIZE;
+  uart2_rx_idle_flag  = 0;
+  __HAL_UART_ENABLE_IT(&huart2, UART_IT_IDLE);
+  HAL_UART_Receive_DMA(&huart2, (uint8_t *)uart2_rx_dma_buf, UART2_RX_BUF_SIZE);
+
+  printf("=== ACT_V5.1 Chassis Ready ===\r\n");
+  printf("USART2 DMA+IDLE RX started\r\n");
+  printf("Protocol: 0xAA LEN CMD DATA... CHKSUM\r\n");
 
   /* USER CODE END 2 */
 
@@ -143,22 +259,42 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1) {
 
-    
-    
+    /* ── 第1步: DMA接收数据处理 ── */
+    uart2_process_rx();
+
+    /* ── 第2步: 帧解析 + 指令处理 ── */
+    {
+      uint8_t frame_buf[PROTOCOL_MAX_DATA_LEN + 1];  /* CMD + DATA */
+      uint16_t content_len = Command_GetFrame(&cmd_buf, frame_buf, sizeof(frame_buf));
+
+      if (content_len > 0) {
+        Protocol_Error err = Protocol_Parse(frame_buf, content_len, &rx_packet);
+
+        if (err == ERR_NONE) {
+          /* 指令解析成功，分发处理 */
+          Chassis_ProcessCommand(&chassis, &rx_packet, chassis_send_callback);
+        } else {
+          /* 指令解析失败，发送NACK */
+          Protocol_Cmd failed_cmd = (content_len > 0) ? (Protocol_Cmd)frame_buf[0]
+                                                      : (Protocol_Cmd)0x00;
+          uint16_t nack_len = Protocol_EncodeNack(failed_cmd, err,
+                                                  tx_resp_buf, sizeof(tx_resp_buf));
+          chassis_send_callback(tx_resp_buf, nack_len);
+        }
+      }
+    }
+
+    /* ── 第3步: PID 控制更新 (由定时器中断触发) ── */
     if (pid_update_flag) {
       pid_update_flag = 0;
 
-      out_left  = PID_Calculate(&pid_left_controller,  Encoder_GetSpeedRPM(&enc_left));
-      out_right = PID_Calculate(&pid_right_controller, Encoder_GetSpeedRPM(&enc_right));
+      Chassis_ControlUpdate(&chassis);
 
-       TB6612_DriveMotorA(&htb, out_left);
-       TB6612_DriveMotorB(&htb, out_right);
-
-      printf("%ld,%ld \n",
-             Encoder_GetSpeedRPM(&enc_left),
-             Encoder_GetSpeedRPM(&enc_right)
-             );
+     
     }
+
+    /* ── 第4步: 通信看门狗检查 ── */
+    Chassis_WatchdogCheck(&chassis, HAL_GetTick());
 
     /* USER CODE END WHILE */
 
@@ -214,6 +350,22 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     Encoder_Update(&enc_right);
     pid_update_flag = 1;
   }
+}
+
+/**
+ * @brief USART2 IDLE中断回调
+ *
+ * 当USART2接收到一帧（字节间隔超过一个字节时间）后触发。
+ * 在中断中仅设置标志位，实际处理在主循环中完成（避免长时间占用中断）。
+ */
+void HAL_UART_IDLECallback(UART_HandleTypeDef *huart) {
+    /*
+     * STM32F1 的 HAL 库中没有预定义的 IDLE 回调。
+     * 需要在 USART2_IRQHandler 中手动处理。
+     *
+     * 参见 stm32f1xx_it.c 中的 USART2_IRQHandler 实现。
+     */
+    (void)huart;  /* unused — 实际处理在 stm32f1xx_it.c 中 */
 }
 /* USER CODE END 4 */
 

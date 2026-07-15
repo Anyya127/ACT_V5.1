@@ -48,6 +48,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Lib/Src/tb6612.c
     Lib/Src/encoder.c
     Lib/Src/pid.c
+    Lib/Src/command.c
+    Lib/Src/protocol.c
+    Lib/Src/chassis.c
 )
 
 # Add include paths
@@ -69,4 +72,9 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
 
     # Add user defined libraries
+)
+
+# Linker script
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+    -T${CMAKE_SOURCE_DIR}/STM32F103XX_FLASH.ld
 )
