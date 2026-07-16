@@ -1,22 +1,12 @@
 /**
  * @file    chassis.h
- * @brief   底盘控制层：命令分发 + 底盘行为控制
+ * @brief   底盘控制层：命令分发 + 运动规划 + PID 速度环
  *
  * 职责:
  *   1. 接收来自通信层的解析指令 (Protocol_Packet)
- *   2. 执行底盘行为: 速度控制、紧急停止、PID参数调整等
- *   3. 管理运动安全: 超时停止、通信看门狗
- *   4. 生成应答帧并通过UART发送
- *
- * 使用流程:
- *   1. Chassis_Init() — 初始化底盘控制状态并关联硬件句柄
- *   2. Chassis_ProcessCommand() — 在主循环中处理解析后的指令
- *   3. Chassis_Update() — 在主循环每个周期调用 (检查看门狗等)
- *   4. Chassis_Enable() / Chassis_Disable() — 使能/失能底盘
- *
- * 安全机制:
- *   - 通信看门狗: 超过 COMM_TIMEOUT_MS 未收到速度指令 → 自动停车
- *   - 速度指令限幅: 防止异常RPM值
+ *   2. 运动规划: MOVE_FORWARD / TURN 命令自动完成并反馈
+ *   3. PID 速度环控制
+ *   4. 安全机制: 通信看门狗、紧急停止
  */
 
 #ifndef __CHASSIS_H__
@@ -26,6 +16,8 @@
 #include "tb6612.h"
 #include "encoder.h"
 #include "pid.h"
+#include "odometry.h"
+#include "ins.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,67 +25,75 @@ extern "C" {
 
 /* ── 配置宏 ──────────────────────────────────────────────────────────── */
 
-/** 通信超时 (ms): 超过此时间未收到速度指令则自动停车。0 = 禁用看门狗 */
-#define CHASSIS_COMM_TIMEOUT_MS  500
+#define CHASSIS_COMM_TIMEOUT_MS  500     /**< 通信超时自动停车         */
+#define CHASSIS_MAX_RPM          500     /**< 最大 RPM                 */
+#define CHASSIS_DEADZONE_RPM     5       /**< 零速死区                 */
 
-/** 速度指令最大 RPM (绝对值) */
-#define CHASSIS_MAX_RPM  500
+/* 运动规划默认参数 */
+#define CHASSIS_DEFAULT_SPEED    100     /**< 默认移动速度 (RPM)       */
+#define CHASSIS_TURN_SPEED       80      /**< 默认旋转速度 (RPM)       */
+#define CHASSIS_MOVE_TIMEOUT_MS  30000   /**< 运动超时 (ms), 30s      */
+#define CHASSIS_DIST_TOLERANCE   5.0f    /**< 距离容差 (mm)            */
+#define CHASSIS_ANGLE_TOLERANCE  3.0f    /**< 角度容差 (度)            */
 
-/** 速度指令最小 RPM (绝对值，低于此值视为停止) */
-#define CHASSIS_DEADZONE_RPM  5
+/* ── 运动规划状态 ────────────────────────────────────────────────────── */
 
-/* ── 底盘控制句柄 ───────────────────────────────────────────────────── */
+typedef enum {
+    MOVE_IDLE       = 0,  /**< 空闲, 无运动任务                    */
+    MOVE_LINEAR     = 1,  /**< 直线运动中 (前进/后退)              */
+    MOVE_TURNING    = 2,  /**< 原地旋转中                          */
+} Move_State;
+
+/* ── 底盘控制句柄 ────────────────────────────────────────────────────── */
 
 typedef struct {
     /* ── 硬件句柄 ── */
-    TB6612_HandleTypeDef   *htb;               /**< 电机驱动句柄        */
-    Encoder_HandleTypeDef  *enc_left;           /**< 左轮编码器句柄      */
-    Encoder_HandleTypeDef  *enc_right;          /**< 右轮编码器句柄      */
-    PID_Controller         *pid_left;           /**< 左轮PID控制器句柄   */
-    PID_Controller         *pid_right;          /**< 右轮PID控制器句柄   */
+    TB6612_HandleTypeDef   *htb;
+    Encoder_HandleTypeDef  *enc_left;
+    Encoder_HandleTypeDef  *enc_right;
+    PID_Controller         *pid_left;
+    PID_Controller         *pid_right;
+
+    /* ── 外部传感器句柄 (里程计 + INS, 运动规划用) ── */
+    const Odometry         *odom;          /**< 里程计 (只读)        */
+    const INS              *ins;           /**< INS (只读)           */
 
     /* ── 目标状态 ── */
-    int16_t  target_left_rpm;     /**< 左轮目标转速 (RPM)              */
-    int16_t  target_right_rpm;    /**< 右轮目标转速 (RPM)              */
+    int16_t  target_left_rpm;
+    int16_t  target_right_rpm;
 
     /* ── 当前状态 (供查询用) ── */
-    int16_t  current_left_rpm;    /**< 左轮当前转速 (RPM)              */
-    int16_t  current_right_rpm;   /**< 右轮当前转速 (RPM)              */
-    float    pid_out_left;        /**< PID左轮输出                     */
-    float    pid_out_right;       /**< PID右轮输出                     */
+    int16_t  current_left_rpm;
+    int16_t  current_right_rpm;
+    float    pid_out_left;
+    float    pid_out_right;
+
+    /* ── 运动规划 ── */
+    Move_State  move_state;                /**< 当前运动状态        */
+    Protocol_Cmd active_move_cmd;          /**< 当前运动指令码      */
+    float    move_target;                  /**< 目标: 距离(mm)/角度(0.1°) */
+    float    move_start_odom;              /**< 起始累计距离 (m)    */
+    float    move_start_yaw;               /**< 起始航向 (度)       */
+    uint32_t move_start_tick;              /**< 运动开始 tick       */
+    uint32_t move_deadline;                /**< 运动超时 tick       */
+    int16_t  move_speed;                   /**< 运动速度 (RPM)      */
+    uint8_t  move_done_pending;            /**< 待发送完成通知      */
 
     /* ── 控制标志 ── */
-    uint8_t  enabled;             /**< 底盘使能标志: 1=使能, 0=失能   */
-    uint8_t  emergency_stopped;   /**< 紧急停止标志: 1=已触发急停      */
+    uint8_t  enabled;
+    uint8_t  emergency_stopped;
 
     /* ── 看门狗 ── */
-    uint32_t last_speed_cmd_tick; /**< 最后一次收到速度指令的tick       */
-    uint16_t comm_timeout_ms;     /**< 通信超时 (ms), 0=禁用           */
+    uint32_t last_speed_cmd_tick;
+    uint16_t comm_timeout_ms;
 } Chassis_HandleTypeDef;
 
-/* ── 回调类型定义 ───────────────────────────────────────────────────── */
+/* ── 回调 ────────────────────────────────────────────────────────────── */
 
-/**
- * @brief 发送应答帧的回调函数类型
- * @param data   要发送的数据指针
- * @param length 数据长度
- *
- * 用户需实现此回调，用于通过UART发送应答帧。
- * 典型实现: HAL_UART_Transmit_DMA(&huart2, data, length);
- */
 typedef void (*Chassis_SendCallback)(const uint8_t *data, uint16_t length);
 
-/* ── API ────────────────────────────────────────────────────────────── */
+/* ── API ──────────────────────────────────────────────────────────────── */
 
-/**
- * @brief 初始化底盘控制句柄
- * @param ch       底盘控制句柄指针
- * @param htb      电机驱动句柄
- * @param enc_l    左轮编码器句柄
- * @param enc_r    右轮编码器句柄
- * @param pid_l    左轮PID控制器句柄
- * @param pid_r    右轮PID控制器句柄
- */
 void Chassis_Init(Chassis_HandleTypeDef *ch,
                   TB6612_HandleTypeDef *htb,
                   Encoder_HandleTypeDef *enc_l,
@@ -101,51 +101,36 @@ void Chassis_Init(Chassis_HandleTypeDef *ch,
                   PID_Controller *pid_l,
                   PID_Controller *pid_r);
 
-/**
- * @brief 使能底盘控制 (允许电机运转)
- * @param ch 底盘控制句柄指针
- */
-void Chassis_Enable(Chassis_HandleTypeDef *ch);
+/** 绑定外部传感器句柄 (运动规划需要) */
+void Chassis_BindSensors(Chassis_HandleTypeDef *ch,
+                         const Odometry *odom,
+                         const INS *ins);
 
-/**
- * @brief 失能底盘控制 (停止电机并冻结)
- * @param ch 底盘控制句柄指针
- */
+void Chassis_Enable(Chassis_HandleTypeDef *ch);
 void Chassis_Disable(Chassis_HandleTypeDef *ch);
 
-/**
- * @brief 处理一条解析后的指令
- * @param ch       底盘控制句柄指针
- * @param packet   解析后的指令包
- * @param send_cb  发送回调函数 (用于发送ACK/NACK/STATUS)
- *
- * @note 此函数在主循环中调用。
- */
 void Chassis_ProcessCommand(Chassis_HandleTypeDef *ch,
                             const Protocol_Packet *packet,
                             Chassis_SendCallback send_cb);
 
 /**
- * @brief 执行一轮PID控制计算并更新电机
- * @param ch 底盘控制句柄指针
+ * @brief PID 控制 + 运动规划更新 (每 10ms)
  *
- * @note 在PID定时周期中调用 (当前在 TIM4 中断中触发标志位，主循环执行)。
+ * 除 PID 速度环外, 还检查运动规划是否完成。
+ * 如果运动完成, 自动停车并设置 move_done_pending 标志。
  */
 void Chassis_ControlUpdate(Chassis_HandleTypeDef *ch);
 
 /**
- * @brief 底盘看门狗检查 (在主循环中调用)
- * @param ch           底盘控制句柄指针
- * @param current_tick 当前系统tick (HAL_GetTick())
+ * @brief 发送待发的完成通知 (在主循环中调用)
  *
- * @note 超时自动停车。
+ * 如果上一轮 Chassis_ControlUpdate 检测到运动完成,
+ * 此函数通过 send_cb 发送 MOVE_DONE 帧。
  */
-void Chassis_WatchdogCheck(Chassis_HandleTypeDef *ch, uint32_t current_tick);
+void Chassis_SendPendingNotification(Chassis_HandleTypeDef *ch,
+                                     Chassis_SendCallback send_cb);
 
-/**
- * @brief 紧急停止 (立即制动，需重新使能才能恢复)
- * @param ch 底盘控制句柄指针
- */
+void Chassis_WatchdogCheck(Chassis_HandleTypeDef *ch, uint32_t current_tick);
 void Chassis_EmergencyStop(Chassis_HandleTypeDef *ch);
 
 #ifdef __cplusplus

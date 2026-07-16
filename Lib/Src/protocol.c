@@ -110,6 +110,22 @@ Protocol_Error Protocol_Parse(const uint8_t *frame, uint16_t len, Protocol_Packe
         if (data_len != LEN_RESET_ENCODER) return ERR_INVALID_LENGTH;
         break;
 
+    case CMD_MOVE_FORWARD:
+        if (data_len != LEN_MOVE_FORWARD) return ERR_INVALID_LENGTH;
+        packet->data.move_forward.distance_mm = (int16_t)((uint16_t)frame[1] | ((uint16_t)frame[2] << 8));
+        packet->data.move_forward.speed_rpm   = (int16_t)((uint16_t)frame[3] | ((uint16_t)frame[4] << 8));
+        break;
+
+    case CMD_TURN:
+        if (data_len != LEN_TURN) return ERR_INVALID_LENGTH;
+        packet->data.turn.angle_decideg = (int16_t)((uint16_t)frame[1] | ((uint16_t)frame[2] << 8));
+        packet->data.turn.speed_rpm     = (int16_t)((uint16_t)frame[3] | ((uint16_t)frame[4] << 8));
+        break;
+
+    case CMD_MOVE_STOP:
+        if (data_len != LEN_MOVE_STOP) return ERR_INVALID_LENGTH;
+        break;
+
     default:
         return ERR_UNKNOWN_CMD;
     }
@@ -171,4 +187,12 @@ uint16_t Protocol_EncodeStatus(int16_t left_rpm, int16_t right_rpm,
     data[7] = (uint8_t)((ro >> 8) & 0xFF);
 
     return encode_frame(CMD_QUERY_STATUS, data, 8, out, out_max);
+}
+
+uint16_t Protocol_EncodeMoveDone(Protocol_Cmd move_cmd, Move_Status status,
+                                 uint8_t *out, uint16_t out_max) {
+    uint8_t data[2];
+    data[0] = (uint8_t)move_cmd;
+    data[1] = (uint8_t)status;
+    return encode_frame(CMD_MOVE_DONE, data, 2, out, out_max);
 }

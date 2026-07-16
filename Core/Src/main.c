@@ -34,6 +34,9 @@
 #include "command.h"
 #include "protocol.h"
 #include "chassis.h"
+#include "imu.h"
+#include "odometry.h"
+#include "ins.h"
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -47,6 +50,7 @@
 
 /** DMA 接收缓冲区大小 (DMA循环接收用) */
 #define UART2_RX_BUF_SIZE  128
+#define UART3_RX_BUF_SIZE  256  /**< IMU 数据量大, 需要更大缓冲 */
 
 /* USER CODE END PD */
 
@@ -76,11 +80,22 @@ volatile uint8_t  uart2_rx_dma_buf[UART2_RX_BUF_SIZE]; /**< DMA目标缓冲区  
 volatile uint8_t  uart2_rx_idle_flag;                   /**< IDLE中断标志   */
 volatile uint16_t uart2_rx_prev_count;                  /**< DMA上一次剩余计数 */
 
+/* ── USART3 IMU DMA 接收 ── */
+volatile uint8_t  uart3_rx_dma_buf[UART3_RX_BUF_SIZE]; /**< IMU DMA目标缓冲  */
+volatile uint8_t  uart3_rx_idle_flag;                   /**< USART3 IDLE标志  */
+volatile uint16_t uart3_rx_prev_count;                  /**< DMA上一次剩余计数 */
+
 /* ── 控制标志 ── */
 volatile uint8_t pid_update_flag;
 
 /* ── 应答帧发送缓冲区 ── */
 uint8_t tx_resp_buf[PROTOCOL_RESPONSE_MAX_LEN];
+
+/* ── IMU / 里程计 / INS ── */
+IMU_Data  imu_data;           /**< IMU 解析数据          */
+Odometry  odom;               /**< 编码器里程计          */
+INS       ins;                /**< 惯性导航融合结果      */
+uint32_t  last_debug_print;   /**< 上次调试打印tick      */
 
 /* USER CODE END PV */
 
@@ -120,7 +135,7 @@ static void chassis_send_callback(const uint8_t *data, uint16_t length) {
 }
 
 /**
- * @brief 检查是否有新数据到达，写入命令缓冲区
+ * @brief 检查 USART2 是否有新数据到达，写入命令缓冲区
  *
  * 在 USART2 IDLE 中断中设置标志位后，在主循环中调用此函数。
  */
@@ -168,6 +183,39 @@ static void uart2_process_rx(void) {
     huart2.hdmarx->Instance->CNDTR = UART2_RX_BUF_SIZE;    /* 重置计数 */
     huart2.hdmarx->Instance->CCR |= DMA_CCR_EN;           /* 重新启用 */
     uart2_rx_prev_count = UART2_RX_BUF_SIZE;
+}
+
+/**
+ * @brief 检查 USART3 (IMU) 是否有新数据到达，送入IMU解析器
+ *
+ * 在 USART3 IDLE 中断中设置标志位后，在主循环中调用此函数。
+ * IMU 数据量大 (约 4×100Hz×11B = 4400 B/s), 使用更大的DMA缓冲 (256B)。
+ */
+static void uart3_process_rx(void) {
+    if (!uart3_rx_idle_flag) return;
+    uart3_rx_idle_flag = 0;
+
+    uint16_t rx_count;
+    uint16_t current_ndtr = __HAL_DMA_GET_COUNTER(huart3.hdmarx);
+
+    if (current_ndtr <= uart3_rx_prev_count) {
+        rx_count = uart3_rx_prev_count - current_ndtr;
+    } else {
+        rx_count = (UART3_RX_BUF_SIZE - current_ndtr) + uart3_rx_prev_count;
+    }
+
+    uart3_rx_prev_count = current_ndtr;
+
+    if (rx_count > 0 && rx_count <= UART3_RX_BUF_SIZE) {
+        /* 送入IMU解析器 (解析函数内部维护状态, 自动帧同步) */
+        IMU_ParseBuffer(&imu_data, (const uint8_t *)uart3_rx_dma_buf, rx_count);
+    }
+
+    /* 重新启动 DMA 接收 */
+    huart3.hdmarx->Instance->CCR &= ~DMA_CCR_EN;
+    huart3.hdmarx->Instance->CNDTR = UART3_RX_BUF_SIZE;
+    huart3.hdmarx->Instance->CCR |= DMA_CCR_EN;
+    uart3_rx_prev_count = UART3_RX_BUF_SIZE;
 }
 
 /* USER CODE END 0 */
@@ -236,6 +284,7 @@ int main(void)
 
   Chassis_Init(&chassis, &htb, &enc_left, &enc_right,
                &pid_left_controller, &pid_right_controller);
+  Chassis_BindSensors(&chassis, &odom, &ins);  /* 运动规划需要里程计+INS */
   Chassis_Enable(&chassis);
 
   /* ── DMA 接收初始化 ──
@@ -249,8 +298,22 @@ int main(void)
   __HAL_UART_ENABLE_IT(&huart2, UART_IT_IDLE);
   HAL_UART_Receive_DMA(&huart2, (uint8_t *)uart2_rx_dma_buf, UART2_RX_BUF_SIZE);
 
+  /* ── USART3 DMA+IDLE 接收初始化 (IMU传感器) ── */
+  uart3_rx_prev_count = UART3_RX_BUF_SIZE;
+  uart3_rx_idle_flag  = 0;
+  __HAL_UART_ENABLE_IT(&huart3, UART_IT_IDLE);
+  HAL_UART_Receive_DMA(&huart3, (uint8_t *)uart3_rx_dma_buf, UART3_RX_BUF_SIZE);
+
+  /* ── IMU / 里程计 / INS 初始化 ── */
+  IMU_Init(&imu_data);
+  Odometry_Init(&odom);
+  INS_Init(&ins);
+  /* 6轴IMU: 不需要对齐 — INS_UpdateIMU 在线估计陀螺仪零偏 */
+  last_debug_print = HAL_GetTick();
+
   printf("=== ACT_V5.1 Chassis Ready ===\r\n");
-  printf("USART2 DMA+IDLE RX started\r\n");
+  printf("USART2 DMA+IDLE RX started (CMD protocol)\r\n");
+  printf("USART3 DMA+IDLE RX started (IMU sensor)\r\n");
   printf("Protocol: 0xAA LEN CMD DATA... CHKSUM\r\n");
 
   /* USER CODE END 2 */
@@ -259,10 +322,23 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1) {
 
-    /* ── 第1步: DMA接收数据处理 ── */
+    /* ── 第1步: UART2 DMA接收数据处理 (上位机指令) ── */
     uart2_process_rx();
 
-    /* ── 第2步: 帧解析 + 指令处理 ── */
+    /* ── 第2步: UART3 DMA接收数据处理 (IMU传感器) ── */
+    uart3_process_rx();
+
+    /* ── 第3步: IMU 数据 → INS 零偏估计 (异步, 约 100Hz) ──
+     *
+     * 6轴IMU: 陀螺仪 gz 低通滤波 + 零偏在线估计
+     * INS_Predict 使用补偿后的陀螺仪积分做航位推算
+     */
+    if (imu_data.gyro_updated) {
+      INS_UpdateIMU(&ins, &imu_data);
+      IMU_ClearFlags(&imu_data);
+    }
+
+    /* ── 第4步: 帧解析 + 指令处理 ── */
     {
       uint8_t frame_buf[PROTOCOL_MAX_DATA_LEN + 1];  /* CMD + DATA */
       uint16_t content_len = Command_GetFrame(&cmd_buf, frame_buf, sizeof(frame_buf));
@@ -284,17 +360,79 @@ int main(void)
       }
     }
 
-    /* ── 第3步: PID 控制更新 (由定时器中断触发) ── */
+    /* ── 第5步: PID 控制更新 + 里程计+INS 预测 (10ms) ── */
     if (pid_update_flag) {
       pid_update_flag = 0;
 
+      /* 编码器已在 TIM4 ISR 中调用 Encoder_Update */
+
+      /* 里程计更新: 计算 ds 和 dtheta */
+      Odometry_Update(&odom,
+                      Encoder_GetCount(&enc_left),
+                      Encoder_GetCount(&enc_right));
+
+      /* INS 预测: 用里程计增量 + INS 自身航向 做航位推算 */
+      INS_Predict(&ins, &odom);
+
+      /* PID 速度环控制 (含运动规划自动完成检测) */
       Chassis_ControlUpdate(&chassis);
 
-     
+      /* 发送运动完成通知 (MOVE_DONE) */
+      Chassis_SendPendingNotification(&chassis, chassis_send_callback);
     }
 
-    /* ── 第4步: 通信看门狗检查 ── */
+    /* ── 第6步: 通信看门狗检查 ── */
     Chassis_WatchdogCheck(&chassis, HAL_GetTick());
+
+    /* ── 第7步: 调试输出 (每 500ms 打印一次) ── */
+    {
+      uint32_t now = HAL_GetTick();
+      if (now - last_debug_print >= 500) {
+        last_debug_print = now;
+
+        /*
+         * 坐标系说明 (上电坐标系, 相对坐标):
+         *   x, y:  上电点为原点 (m)
+         *   yaw:   航向角, 0°=上电朝向, 范围[0,360)
+         *   v:     线速度 (m/s)
+         *   w:     角速度 (°/s, 正值=左转, 陀螺仪补偿后)
+         *   bias:  陀螺仪Z轴零偏估计 (°/s)
+         */
+
+        /* ── INS 融合结果 (核心) ── */
+        printf("[INS]  x:%.3f y:%.3f yaw:%.1f° "
+               "v:%.3fm/s bias:%.2f°/s\r\n",
+               ins.pose.x, ins.pose.y,
+               INS_GetYawDeg(&ins),
+               INS_GetLinearVel(&ins),
+               INS_GetGyroBias(&ins) * 180.0f / 3.14159265f);
+
+        /* ── 里程计增量 (小车体坐标系) ── */
+        printf("[ODOM] ds:%.4fm dtheta:%.2f° dist:%.3fm "
+               "vL:%.3f vR:%.3fm/s\r\n",
+               odom.delta.ds,
+               odom.delta.dtheta * 180.0f / 3.14159265f,
+               Odometry_GetTotalDistance(&odom),
+               odom.velocity.left_wheel,
+               odom.velocity.right_wheel);
+
+        /* ── IMU 原始数据 ── */
+        printf("[IMU]  gyro_raw:%.1f,%.1f,%.1f°/s "
+               "gyro_filt:%.2f°/s "
+               "accel:%.2f,%.2f,%.2fm/s²\r\n",
+               imu_data.gyro.gx, imu_data.gyro.gy, imu_data.gyro.gz,
+               ins.gyro_filtered * 180.0f / 3.14159265f,
+               imu_data.accel.ax, imu_data.accel.ay, imu_data.accel.az);
+
+        /* ── 帧统计 ── */
+        printf("[STAT] IMU frames:%lu err:%lu "
+               "pred:%lu imu:%lu\r\n\r\n",
+               (unsigned long)imu_data.frame_count,
+               (unsigned long)imu_data.checksum_err_count,
+               (unsigned long)ins.update_count,
+               (unsigned long)ins.imu_update_count);
+      }
+    }
 
     /* USER CODE END WHILE */
 
@@ -352,21 +490,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
   }
 }
 
-/**
- * @brief USART2 IDLE中断回调
- *
- * 当USART2接收到一帧（字节间隔超过一个字节时间）后触发。
- * 在中断中仅设置标志位，实际处理在主循环中完成（避免长时间占用中断）。
- */
-void HAL_UART_IDLECallback(UART_HandleTypeDef *huart) {
-    /*
-     * STM32F1 的 HAL 库中没有预定义的 IDLE 回调。
-     * 需要在 USART2_IRQHandler 中手动处理。
-     *
-     * 参见 stm32f1xx_it.c 中的 USART2_IRQHandler 实现。
-     */
-    (void)huart;  /* unused — 实际处理在 stm32f1xx_it.c 中 */
-}
 /* USER CODE END 4 */
 
 /**

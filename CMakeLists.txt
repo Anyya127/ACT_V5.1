@@ -51,6 +51,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Lib/Src/command.c
     Lib/Src/protocol.c
     Lib/Src/chassis.c
+    Lib/Src/imu.c
+    Lib/Src/odometry.c
+    Lib/Src/ins.c
 )
 
 # Add include paths
@@ -70,9 +73,19 @@ list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 # Add linked libraries
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
+    m        # math library (sinf, cosf, etc.)
 
     # Add user defined libraries
 )
+
+# Add libraries to the project
+target_link_libraries(${CMAKE_PROJECT_NAME} ${MX_LINK_LIBS})
+
+# 启用 printf/sprintf 浮点数格式化支持 (newlib-nano 默认不链接浮点格式化代码)
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+    -u _printf_float
+)
+
 
 # Linker script
 target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
